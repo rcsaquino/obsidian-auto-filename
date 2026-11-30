@@ -42,4 +42,5 @@ jobs:
           gh release create "$tag" \
             --title="$tag" \
             --draft \
+            --generate-notes \
             release/main.js release/manifest.json release/styles.css

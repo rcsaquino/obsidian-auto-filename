@@ -1,4 +1,12 @@
-import { Notice, Plugin, PluginSettingTab, Setting, TFile } from "obsidian";
+import {
+	Notice,
+	Plugin,
+	PluginSettingTab,
+	Setting,
+	SettingDefinitionItem,
+	TFile,
+	TFolder,
+} from "obsidian";
 
 interface PluginSettings {
 	includeFolders: string[];
@@ -23,6 +31,21 @@ const DEFAULT_SETTINGS: PluginSettings = {
 	checkInterval: 500,
 	illegalCharReplacement: " ",
 };
+
+// Characters that should be avoided in filenames
+const ILLEGAL_FILENAME_CHARS = '\\/:*?"<>|#^[]';
+
+function sanitizeIllegalReplacement(value: string): string {
+	let sanitized = "";
+	for (const char of value) {
+		if (!ILLEGAL_FILENAME_CHARS.includes(char)) sanitized += char;
+	}
+	return sanitized;
+}
+
+function showInlineTitle(): boolean {
+	return activeDocument.body.classList.contains("show-inline-title");
+}
 
 // Global variables for "Rename all files" setting
 let renamedFileCount = 0;
@@ -81,6 +104,44 @@ function inTargetFolder(file: TFile, settings: PluginSettings): boolean {
 	}
 
 	return false; // False if all checks fail
+}
+
+// Roots of the folders the user asked Auto Filename to watch. Walking these
+// instead of listing every vault file keeps file access inside the target
+// folders; "**" is the explicit opt-in for the whole vault.
+function targetFolderRoots(settings: PluginSettings): string[] {
+	const roots = new Set<string>();
+	for (const rawFolder of settings.includeFolders) {
+		const folder = normalizeFolderEntry(rawFolder);
+		if (!folder) continue;
+
+		if (folder === "**") {
+			roots.add("/");
+		} else if (folder.endsWith("/**")) {
+			const baseFolder = folder.slice(0, -3).replace(/\/+$/, "");
+			roots.add(baseFolder === "" ? "/" : baseFolder);
+		} else {
+			roots.add(folder);
+		}
+	}
+	return Array.from(roots);
+}
+
+function collectMarkdownFiles(
+	folder: TFolder,
+	out: TFile[],
+	seen: Set<string>,
+): void {
+	for (const child of folder.children) {
+		if (child instanceof TFile) {
+			if (child.extension === "md" && !seen.has(child.path)) {
+				seen.add(child.path);
+				out.push(child);
+			}
+		} else if (child instanceof TFolder) {
+			collectMarkdownFiles(child, out, seen);
+		}
+	}
 }
 
 // Frontmatter keys that opt an individual file out of auto-rename.
@@ -178,25 +239,21 @@ export default class AutoFilename extends Plugin {
 		// ---
 		// auto-filename-ignore: true
 		// ---
-		try {
-			const frontmatter = this.app.metadataCache.getFileCache(file)
-				?.frontmatter as Record<string, unknown> | undefined;
-			if (isOptedOut(frontmatter)) return;
-		} catch {
-			// Ignore cache errors and fall through to content check below.
-		}
+		const frontmatter =
+			this.app.metadataCache.getFileCache(file)?.frontmatter;
+		if (isOptedOut(frontmatter)) return;
 
 		// Debounce to avoid performance issues if noDelay is disabled or checkInterval is 0
 		if (noDelay === false) {
 			if (onTimeout) {
 				// Clear timeout only if renameFile is called on the same file.
 				if (previousFile == file.path) {
-					activeWindow.clearTimeout(timeout);
+					window.clearTimeout(timeout);
 				}
 
 				previousFile = file.path;
 
-				timeout = activeWindow.setTimeout(() => {
+				timeout = window.setTimeout(() => {
 					onTimeout = false;
 					void this.renameFile(file);
 				}, this.settings.checkInterval);
@@ -257,7 +314,6 @@ export default class AutoFilename extends Plugin {
 			}
 		}
 
-		const illegalChars = '\\/:*?"<>|#^[]'; // Characters that should be avoided in filenames
 		const illegalNames: string[] = [
 			"CON",
 			"PRN",
@@ -309,11 +365,11 @@ export default class AutoFilename extends Plugin {
 			// replacement (default: space) instead of deleting them, so
 			// e.g. "3/7/9" becomes "3 7 9" instead of "379".
 			// An empty replacement preserves the old strip behavior.
-				if (!illegalChars.includes(char)) {
-					newFileName += char;
-				} else {
-					newFileName += this.settings.illegalCharReplacement ?? " ";
-				}
+			if (!ILLEGAL_FILENAME_CHARS.includes(char)) {
+				newFileName += char;
+			} else {
+				newFileName += this.settings.illegalCharReplacement ?? " ";
+			}
 		}
 
 		// Remove emojis as set by user
@@ -365,6 +421,27 @@ export default class AutoFilename extends Plugin {
 		renamedFileCount += 1;
 	}
 
+	// Markdown files inside the folders listed under Include. Walks the folder
+	// tree from those roots instead of enumerating the whole vault.
+	filesInTargetFolders(): TFile[] {
+		const files: TFile[] = [];
+		const seen = new Set<string>();
+
+		for (const root of targetFolderRoots(this.settings)) {
+			const folder =
+				root === "/"
+					? this.app.vault.getRoot()
+					: this.app.vault.getAbstractFileByPath(root);
+			if (folder instanceof TFolder) {
+				collectMarkdownFiles(folder, files, seen);
+			}
+		}
+
+		// Walking "Notes" also reaches "Notes/Sub", so apply the entry's
+		// exact vs recursive rule to the files that were walked.
+		return files.filter((file) => inTargetFolder(file, this.settings));
+	}
+
 	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
 	}
@@ -377,8 +454,11 @@ export default class AutoFilename extends Plugin {
 		);
 	}
 
-	async onload(): Promise<void> {
-		await this.loadSettings();
+	onload(): void {
+		// Start from defaults so event handlers never see undefined settings
+		// while the persisted settings load.
+		this.settings = Object.assign({}, DEFAULT_SETTINGS);
+		void this.loadSettings();
 		this.addSettingTab(new AutoFilenameSettings(this.app, this));
 
 		// Triggers when vault is modified such as when editing files.
@@ -421,8 +501,7 @@ export default class AutoFilename extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on("file-open", (file) => {
 				if (!file) return;
-				if (!activeDocument.body.classList.contains("show-inline-title"))
-					return;
+				if (!showInlineTitle()) return;
 
 				const shouldHide =
 					this.settings.isTitleHidden &&
@@ -446,6 +525,126 @@ export default class AutoFilename extends Plugin {
 
 class AutoFilenameSettings extends PluginSettingTab {
 	plugin: AutoFilename;
+
+	// Obsidian 1.13.0+ renders these definitions and indexes them for
+	// settings search. Older versions fall back to display() below. Keeping
+	// both is Obsidian's documented dual-support pattern.
+	getSettingDefinitions(): SettingDefinitionItem<keyof PluginSettings>[] {
+		return [
+			{
+				name: "Include",
+				desc: "Folder paths where Auto Filename would auto rename files. Separate by new line. Case sensitive. Use ** for all folders, or folder/** for recursive matching.",
+				control: {
+					type: "textarea",
+					key: "includeFolders",
+					placeholder: "**\nfolder\nfolder/**",
+					rows: 4,
+				},
+			},
+			{
+				name: "Use the header as filename",
+				desc: "Use the header as filename if the file starts with a header",
+				control: { type: "toggle", key: "useHeader" },
+			},
+			{
+				name: "Only use the first line",
+				desc: "Ignore succeeding lines of text when determining filename.",
+				control: { type: "toggle", key: "useFirstLine" },
+			},
+			{
+				name: "Hide inline title for target folder",
+				desc: showInlineTitle()
+					? 'Override "Appearance > Interface > Show inline title" for files on the target folder.'
+					: 'Enable "Appearance > Interface > Show inline title" in options to use this setting.',
+				control: {
+					type: "toggle",
+					key: "isTitleHidden",
+					disabled: () => !showInlineTitle(),
+				},
+			},
+			{
+				name: "YAML support",
+				desc: "Enables YAML support.",
+				control: { type: "toggle", key: "supportYAML" },
+			},
+			{
+				name: "Include Emojis",
+				desc: "Include Emojis in the filename.",
+				control: { type: "toggle", key: "includeEmojis" },
+			},
+			{
+				name: "Character count",
+				desc: "Auto Filename will use the first x number of characters in file as filename.",
+				control: {
+					type: "number",
+					key: "charCount",
+					placeholder: `10-100 (Default: ${DEFAULT_SETTINGS.charCount})`,
+					min: 10,
+					max: 100,
+					defaultValue: DEFAULT_SETTINGS.charCount,
+				},
+			},
+			{
+				name: "Check interval",
+				desc: "Interval in milliseconds of how often to rename files while editing. Increase if there's performance issues.",
+				control: {
+					type: "number",
+					key: "checkInterval",
+					placeholder: `Default: ${DEFAULT_SETTINGS.checkInterval}`,
+					min: 0,
+					defaultValue: DEFAULT_SETTINGS.checkInterval,
+				},
+			},
+			{
+				name: "Illegal character replacement",
+				desc: 'Character(s) to replace illegal filename characters (\\ / : * ? " < > | # ^ [ ]) with. Leave empty to delete them.',
+				control: {
+					type: "text",
+					key: "illegalCharReplacement",
+					placeholder: `Default: "${DEFAULT_SETTINGS.illegalCharReplacement}" (space)`,
+				},
+			},
+			{
+				name: "Ignore individual files",
+				desc: "Add `auto-filename-ignore: true` to a note's frontmatter (Properties) to prevent Auto Filename from renaming that file. Also accepts `auto-filename: ignore` in frontmatter. Applies to automatic renames and \"Rename all files\".",
+			},
+			{
+				name: "Rename all files",
+				desc: "Force rename all files on the target folder. Warning: To be safe, make sure you backup before proceeding.",
+				render: (setting) => this.addRenameAllButton(setting),
+			},
+		];
+	}
+
+	// Two settings store a different shape than their control. The include
+	// list is newline-separated text, and the replacement string is sanitized
+	// as it is entered.
+	getControlValue(key: string): unknown {
+		if (key === "includeFolders") {
+			return this.plugin.settings.includeFolders.join("\n");
+		}
+		return super.getControlValue(key);
+	}
+
+	async setControlValue(key: string, value: unknown): Promise<void> {
+		if (key === "includeFolders") {
+			// Split on \r?\n (Windows), trim, and drop empty lines so
+			// entries like "temp/\u811a\u672c\r" still match.
+			this.plugin.settings.includeFolders = String(value ?? "")
+				.split(/\r?\n/)
+				.map((line) => line.trim())
+				.filter((line) => line.length > 0);
+		} else if (key === "illegalCharReplacement") {
+			// Lone dots are safe because leading dots are trimmed from the
+			// filename later.
+			this.plugin.settings.illegalCharReplacement =
+				sanitizeIllegalReplacement(String(value ?? ""));
+		} else {
+			await super.setControlValue(key, value);
+			return;
+		}
+		await this.plugin.saveSettings();
+	}
 
 	display(): void {
 		this.containerEl.empty();
@@ -503,8 +702,7 @@ class AutoFilenameSettings extends PluginSettingTab {
 			});
 
 		// Setting 4
-		const shouldDisable =
-			!activeDocument.body.classList.contains("show-inline-title");
+		const shouldDisable = !showInlineTitle();
 		const description: string = shouldDisable
 			? 'Enable "Appearance > Interface > Show inline title" in options to use this setting.'
 			: 'Override "Appearance > Interface > Show inline title" for files on the target folder.';
@@ -613,16 +811,8 @@ class AutoFilenameSettings extends PluginSettingTab {
 					.setPlaceholder(`Default: "${DEFAULT_SETTINGS.illegalCharReplacement}" (space)`)
 					.setValue(this.plugin.settings.illegalCharReplacement ?? " ")
 					.onChange(async (value) => {
-						// Sanitize: strip any illegal chars from the replacement itself
-						// so it can't reintroduce an invalid filename.
-						const illegalChars = '\\/:*?"<>|#^[]';
-						let sanitized = "";
-						for (const c of value) {
-							if (!illegalChars.includes(c)) sanitized += c;
-						}
-						// Allow empty (strip mode) or any safe string.
-						// Lone dots are trimmed later, so they are safe to keep.
-						this.plugin.settings.illegalCharReplacement = sanitized;
+						this.plugin.settings.illegalCharReplacement =
+							sanitizeIllegalReplacement(value);
 						await this.plugin.saveSettings();
 					}),
 			);
@@ -635,33 +825,32 @@ class AutoFilenameSettings extends PluginSettingTab {
 			);
 
 		// Setting 11
-		new Setting(this.containerEl)
+		const renameAllSetting = new Setting(this.containerEl)
 			.setName("Rename all files")
 			.setDesc(
 				"Force rename all files on the target folder. Warning: To be safe, make sure you backup before proceeding.",
-			)
-			.addButton((button) =>
-				button.setButtonText("Rename").onClick(async () => {
-					const filesToRename: TFile[] = [];
-					this.app.vault.getMarkdownFiles().forEach((file) => {
-						if (inTargetFolder(file, this.plugin.settings)) {
-							filesToRename.push(file);
-						}
-					});
-
-					new Notice(`Renaming files, please wait...`);
-
-					renamedFileCount = 0;
-					tempNewPaths = [];
-					await Promise.all(
-						filesToRename.map((file: TFile) =>
-							this.plugin.renameFile(file, true),
-						),
-					);
-					new Notice(
-						`Renamed ${renamedFileCount}/${filesToRename.length} files.`,
-					);
-				}),
 			);
+		this.addRenameAllButton(renameAllSetting);
+	}
+
+	private addRenameAllButton(setting: Setting): void {
+		setting.addButton((button) =>
+			button.setButtonText("Rename").onClick(() => {
+				void this.renameAllInTargetFolders();
+			}),
+		);
+	}
+
+	private async renameAllInTargetFolders(): Promise<void> {
+		const filesToRename = this.plugin.filesInTargetFolders();
+
+		new Notice(`Renaming files, please wait...`);
+
+		renamedFileCount = 0;
+		tempNewPaths = [];
+		await Promise.all(
+			filesToRename.map((file) => this.plugin.renameFile(file, true)),
+		);
+		new Notice(`Renamed ${renamedFileCount}/${filesToRename.length} files.`);
 	}
 }

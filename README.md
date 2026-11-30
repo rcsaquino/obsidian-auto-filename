@@ -66,8 +66,12 @@
         - No input. Add `auto-filename-ignore: true` to a note's frontmatter (Properties) to prevent Auto Filename from renaming that file. Also accepts `auto-filename: ignore` in frontmatter. Applies to automatic renames and "Rename all files".
     - Rename All files
         - Button
-        - Renames all files on the target folder.
+        - Renames all files in the folders listed under Include.
         - Warning: To be safe, make sure you backup before proceeding.
+
+## Data access
+
+Auto Filename only reads and renames notes inside the folders listed under **Include**. "Rename all files" walks those folders rather than the whole vault; `**` is the only setting that widens it to every folder. Filenames are derived locally from note contents, and the plugin makes no network requests.
 
 ## Manual install
 1. Download `main.js`, `styles.css` and `manifest.json` from the [latest release](https://github.com/rcsaquino/obsidian-auto-filename/releases/latest).
