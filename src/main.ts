@@ -1,4 +1,5 @@
 import {
+	MarkdownView,
 	Notice,
 	Plugin,
 	PluginSettingTab,
@@ -46,6 +47,9 @@ function sanitizeIllegalReplacement(value: string): string {
 function showInlineTitle(): boolean {
 	return activeDocument.body.classList.contains("show-inline-title");
 }
+
+const INLINE_TITLE_HIDDEN_CLASS = "hide-inline-title";
+const NEW_NOTE_FOCUS_WINDOW_MS = 2000;
 
 // Global variables for "Rename all files" setting
 let renamedFileCount = 0;
@@ -223,6 +227,11 @@ function hasIgnoreFlagInContent(content: string): boolean {
 
 export default class AutoFilename extends Plugin {
 	settings: PluginSettings;
+
+	// Markdown files created moments ago. Obsidian opens a new note with a
+	// rename focus, and the title must stay visible long enough to receive
+	// it. Otherwise Obsidian falls back to focusing the view header title.
+	private pendingTitleFocus = new WeakMap<TFile, number>();
 
 	// Function for renaming files
 	async renameFile(file: TFile, noDelay = false): Promise<void> {
@@ -490,6 +499,12 @@ export default class AutoFilename extends Plugin {
 		this.registerEvent(
 			this.app.vault.on("create", (abstractFile) => {
 				if (abstractFile instanceof TFile) {
+					if (abstractFile.extension === "md") {
+						this.pendingTitleFocus.set(
+							abstractFile,
+							Date.now(),
+						);
+					}
 					const noDelay = this.settings.checkInterval === 0;
 					void this.renameFile(abstractFile, noDelay);
 				}
@@ -511,14 +526,57 @@ export default class AutoFilename extends Plugin {
 					.querySelector(".workspace-leaf.mod-active")
 					?.querySelector(".inline-title");
 				if (!target) return;
-				const customCss = "hide-inline-title";
-				if (shouldHide && !target.classList.contains(customCss)) {
-					target.classList.add(customCss);
+
+				const createdAt = this.pendingTitleFocus.get(file);
+				const isNewNote =
+					createdAt !== undefined &&
+					Date.now() - createdAt < NEW_NOTE_FOCUS_WINDOW_MS;
+				if (createdAt !== undefined) {
+					this.pendingTitleFocus.delete(file);
 				}
-				if (!shouldHide && target.classList.contains(customCss)) {
-					target.classList.remove(customCss);
+
+				// Keep the title visible for a new note so Obsidian can put
+				// its rename focus on the inline title. The focus handler
+				// below hides it and moves focus to the note body. Hiding it
+				// now makes Obsidian fall back to the view header title.
+				if (shouldHide && isNewNote) {
+					target.classList.remove(INLINE_TITLE_HIDDEN_CLASS);
+				} else {
+					target.classList.toggle(
+						INLINE_TITLE_HIDDEN_CLASS,
+						shouldHide,
+					);
 				}
 			}),
+		);
+
+		// Obsidian focuses the inline title when a note opens with the rename
+		// state (new note, unique note, obsidian://new). Move that focus to the
+		// note body, then hide the title. Doing this on focus instead of on
+		// file-open keeps Obsidian from falling back to the view header title.
+		this.registerDomEvent(
+			activeDocument,
+			"focusin",
+			(event) => {
+				if (!showInlineTitle()) return;
+
+				const target = event.target as Element | null;
+				if (!target || typeof target.closest !== "function") return;
+				const title = target.closest(".inline-title");
+				if (!title || title.closest(".markdown-embed")) return;
+
+				const view =
+					this.app.workspace.getActiveViewOfType(MarkdownView);
+				if (!view?.file) return;
+				if (!view.containerEl.contains(title)) return;
+				if (!this.settings.isTitleHidden) return;
+				if (!inTargetFolder(view.file, this.settings)) return;
+
+				title.classList.add(INLINE_TITLE_HIDDEN_CLASS);
+				this.pendingTitleFocus.delete(view.file);
+				view.editor.focus();
+			},
+			true,
 		);
 	}
 }
@@ -554,8 +612,8 @@ class AutoFilenameSettings extends PluginSettingTab {
 			{
 				name: "Hide inline title for target folder",
 				desc: showInlineTitle()
-					? 'Override "Appearance > Interface > Show inline title" for files on the target folder.'
-					: 'Enable "Appearance > Interface > Show inline title" in options to use this setting.',
+					? 'Override "Editor > Display > Inline title" for files on the target folder.'
+					: 'Enable "Editor > Display > Inline title" in options to use this setting.',
 				control: {
 					type: "toggle",
 					key: "isTitleHidden",
@@ -704,8 +762,8 @@ class AutoFilenameSettings extends PluginSettingTab {
 		// Setting 4
 		const shouldDisable = !showInlineTitle();
 		const description: string = shouldDisable
-			? 'Enable "Appearance > Interface > Show inline title" in options to use this setting.'
-			: 'Override "Appearance > Interface > Show inline title" for files on the target folder.';
+			? 'Enable "Editor > Display > Inline title" in options to use this setting.'
+			: 'Override "Editor > Display > Inline title" for files on the target folder.';
 		const hideTitleSetting = new Setting(this.containerEl)
 			.setName("Hide inline title for target folder")
 			.setDesc(description)
@@ -717,7 +775,7 @@ class AutoFilenameSettings extends PluginSettingTab {
 						await this.plugin.saveSettings();
 					});
 			});
-		// Disable this setting if the obsidian setting "Show inline title" is disabled.
+		// Disable this setting if Obsidian's "Inline title" setting is disabled.
 		// NOTE: `Setting.setDisabled` requires Obsidian 1.2.3+, but minAppVersion
 		// is 0.15.0, so apply the disabled state manually with long-available
 		// APIs (`settingEl` / `controlEl`) instead.

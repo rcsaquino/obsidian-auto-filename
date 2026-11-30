@@ -29,9 +29,10 @@ Auto Filename renames notes in Obsidian using the first x characters of each not
     - Ignores lines after the first when building the filename.
     - Default: off
 - Hide inline title for target folder
-    - Overrides "Appearance > Interface > Show inline title" for notes in the target folders.
-    - Requires "Show inline title" to be enabled in options.
-    - Default: off
+    - Overrides "Editor > Display > Inline title" for notes in the target folders.
+    - Requires "Inline title" to be enabled in Editor settings.
+    - When on, new notes skip the title and put the cursor in the note body.
+    - Default: on
 - YAML support
     - Skips YAML frontmatter when building the filename.
     - Default: on
