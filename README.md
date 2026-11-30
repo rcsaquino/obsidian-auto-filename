@@ -4,7 +4,7 @@ Auto Filename renames notes in Obsidian using the first x characters of each not
 
 ## Demo
 
-![](https://github.com/rcsaquino/obsidian-auto-filename/blob/main/assets/demo.gif)
+![Demo](https://raw.githubusercontent.com/rcsaquino/obsidian-auto-filename/main/assets/demo.gif)
 
 ## How to use
 
